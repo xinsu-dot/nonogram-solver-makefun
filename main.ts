@@ -1,8 +1,8 @@
 // Nonogram solver for make.fun nonogram-solver-01: exact line solving (bitset DFA
-// forward/backward), full probing (each unknown cell tried both ways, agreements and
-// contradictions deduced), depth-first search branching on the cell whose trials
-// determine the most, line-solve results cached. Work is budgeted in line solves,
-// never by the clock, so two runs write the same bytes.
+// forward/backward), loopy belief propagation with decimation, and full probing
+// (each unknown cell tried both ways) with depth-first search branching on the
+// cell whose trials determine the most; line-solve results cached. Work is
+// budgeted in counted units, never by the clock, so two runs write the same bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -282,7 +282,7 @@ function probe(puzzle, grid, budget, opts = {}) {
 }
 
 function search(puzzle, opts = {}) {
-  const { budget = Infinity, probeCap = Infinity, valueOrder = 'more', branchMode = 'score', rng = null, nodeCap = Infinity, trialCap = Infinity, maxCells = Infinity, fullProbe = false, scoreMode = 'min', topK = 1 } = opts;
+  const { budget = Infinity, probeCap = Infinity, valueOrder = 'more', branchMode = 'score', rng = null, nodeCap = Infinity, trialCap = Infinity, maxCells = Infinity, fullProbe = false, scoreMode = 'min', topK = 1, belief = null, startGrid = null } = opts;
   const { W, H } = puzzle;
   let work = 0, nodes = 0, out = false;
   let solution = null;
@@ -299,10 +299,12 @@ function search(puzzle, opts = {}) {
       const cand = [];
       for (const [c, info] of r.scores) {
         if (grid[c] !== UNKNOWN) continue;
-        const s = scoreMode === 'min' ? info[0] * 100000 + info[1] + info[2]
+        let s = scoreMode === 'min' ? info[0] * 100000 + info[1] + info[2]
           : scoreMode === 'sum' ? info[1] + info[2]
           : scoreMode === 'prod' ? info[1] * info[2]
           : info[0];
+        if (belief && scoreMode === 'minU') s = (info[0] * 1000 + info[1] + info[2]) / (1 + Math.abs(belief[c]));
+        if (belief && scoreMode === 'uncertain') s = -Math.abs(belief[c]) * 100000 + info[0];
         cand.push([s, c, info]);
       }
       cand.sort((a, b) => b[0] - a[0]);
@@ -322,6 +324,7 @@ function search(puzzle, opts = {}) {
     let order = [FILLED, EMPTY];
     if (bestInfo && valueOrder === 'more') order = bestInfo[1] >= bestInfo[2] ? [FILLED, EMPTY] : [EMPTY, FILLED];
     if (bestInfo && valueOrder === 'less') order = bestInfo[1] <= bestInfo[2] ? [FILLED, EMPTY] : [EMPTY, FILLED];
+    if (belief && valueOrder === 'belief') order = belief[cell] >= 0 ? [FILLED, EMPTY] : [EMPTY, FILLED];
     if (rng && rng() < (opts.randValue ?? 0)) order = [order[1], order[0]];
     const y = (cell / W) | 0, x = cell % W;
     for (const v of order) {
@@ -334,8 +337,217 @@ function search(puzzle, opts = {}) {
       if (out || solution) return;
     }
   };
-  visit(new Int8Array(W * H), 0, null);
+  visit(startGrid ? startGrid.slice() : new Int8Array(W * H), 0, null);
   return { solution, work, nodes, complete: !out };
+}
+
+// --- Belief propagation ---
+// Build DFA for a clue: states in order A_j, B_{j,t}, C_j, A_k.
+function buildDFA(clue) {
+  const transF = [], transE = [];
+  const cs = [];
+  const add = () => { transF.push(-1); transE.push(-1); return transF.length - 1; };
+  for (let j = 0; j < clue.length; j++) {
+    const a = add();
+    transE[a] = a;
+    let prev = a;
+    for (let t = 1; t < clue[j]; t++) { const b = add(); transF[prev] = b; prev = b; }
+    const c = add();
+    transF[prev] = c;
+    cs.push(c);
+  }
+  const ak = add();
+  transE[ak] = ak;
+  for (let j = 0; j < cs.length; j++) transE[cs[j]] = cs[j] + 1;
+  const accept = new Uint8Array(transF.length);
+  accept[ak] = 1;
+  if (clue.length > 0) accept[cs[cs.length - 1]] = 1;
+  return { transF: Int32Array.from(transF), transE: Int32Array.from(transE), accept, n: transF.length };
+}
+
+function makeBP(puzzle) {
+  const dfas = puzzle.lines.map(l => buildDFA([...l.clue]));
+  const maxL = Math.max(puzzle.W, puzzle.H);
+  const maxS = Math.max(...dfas.map(d => d.n));
+  return {
+    dfas,
+    alpha: new Float64Array((maxL + 1) * maxS),
+    beta: new Float64Array((maxL + 1) * maxS),
+    aIn: new Float64Array(maxL),
+    wf: new Float64Array(maxL),
+  };
+}
+
+// Run BP iterations, warm-starting messages in state {msgFromRow, msgFromCol} (created if null).
+// Returns {belief, msgFromRow, msgFromCol, lastChange, lineUpdates}
+function runBP(puzzle, grid, opts = {}, bp = null) {
+  const { iterations = 100, damping = 0.5, tol = 1e-4, init = null } = opts;
+  const { W, H, lines } = puzzle;
+  const N = W * H;
+  const msgFromRow = init ? init.msgFromRow : new Float64Array(N);
+  const msgFromCol = init ? init.msgFromCol : new Float64Array(N);
+  bp = bp ?? makeBP(puzzle);
+  const { dfas, alpha, beta, aIn, wf } = bp;
+  let lastChange = Infinity;
+  let lineUpdates = 0;
+  for (let iter = 0; iter < iterations; iter++) {
+    lastChange = 0;
+    for (let li = 0; li < lines.length; li++) {
+      lineUpdates++;
+      const line = lines[li];
+      const cells = line.cells, L = cells.length;
+      const dfa = dfas[li], S = dfa.n;
+      const transF = dfa.transF, transE = dfa.transE, accept = dfa.accept;
+      const isRow = li < H;
+      const msgOther = isRow ? msgFromCol : msgFromRow;
+      const msgSelf = isRow ? msgFromRow : msgFromCol;
+      for (let i = 0; i < L; i++) {
+        const c = cells[i];
+        const gv = grid[c];
+        const a = gv === FILLED ? 30 : gv === EMPTY ? -30 : msgOther[c];
+        aIn[i] = a;
+        wf[i] = Math.exp(a > 30 ? 30 : a < -30 ? -30 : a);
+      }
+      // alpha
+      for (let s = 0; s < S; s++) alpha[s] = 0;
+      alpha[0] = 1;
+      for (let i = 0; i < L; i++) {
+        const base = i * S, nb = base + S, w = wf[i];
+        for (let s = 0; s < S; s++) alpha[nb + s] = 0;
+        let sum = 0;
+        for (let s = 0; s < S; s++) {
+          const av = alpha[base + s];
+          if (av === 0) continue;
+          const tf = transF[s];
+          if (tf >= 0) alpha[nb + tf] += av * w;
+          const te = transE[s];
+          if (te >= 0) alpha[nb + te] += av;
+        }
+        for (let s = 0; s < S; s++) sum += alpha[nb + s];
+        if (sum === 0) break;
+        const inv = 1 / sum;
+        for (let s = 0; s < S; s++) alpha[nb + s] *= inv;
+      }
+      // beta
+      const lb = L * S;
+      for (let s = 0; s < S; s++) beta[lb + s] = accept[s];
+      for (let i = L - 1; i >= 0; i--) {
+        const base = i * S, nb = base + S, w = wf[i];
+        let sum = 0;
+        for (let s = 0; s < S; s++) {
+          let v = 0;
+          const tf = transF[s];
+          if (tf >= 0) v += w * beta[nb + tf];
+          const te = transE[s];
+          if (te >= 0) v += beta[nb + te];
+          beta[base + s] = v;
+          sum += v;
+        }
+        if (sum === 0) break;
+        const inv = 1 / sum;
+        for (let s = 0; s < S; s++) beta[base + s] *= inv;
+      }
+      // messages
+      const keep = damping, take = 1 - damping;
+      for (let i = 0; i < L; i++) {
+        const c = cells[i];
+        if (grid[c] !== UNKNOWN) continue;
+        const base = i * S, nb = base + S, w = wf[i];
+        let pF = 0, pE = 0;
+        for (let s = 0; s < S; s++) {
+          const av = alpha[base + s];
+          if (av === 0) continue;
+          const tf = transF[s];
+          if (tf >= 0) pF += av * w * beta[nb + tf];
+          const te = transE[s];
+          if (te >= 0) pE += av * beta[nb + te];
+        }
+        let msg;
+        if (pF === 0) msg = pE === 0 ? 0 : -30;
+        else if (pE === 0) msg = 30;
+        else msg = Math.log(pF / pE) - aIn[i];
+        if (msg > 30) msg = 30; else if (msg < -30) msg = -30;
+        const old = msgSelf[c];
+        const nv = old * keep + msg * take;
+        msgSelf[c] = nv;
+        const ch = nv > old ? nv - old : old - nv;
+        if (ch > lastChange) lastChange = ch;
+      }
+    }
+    if (lastChange < tol) break;
+  }
+  const belief = new Float64Array(N);
+  for (let c = 0; c < N; c++) {
+    belief[c] = grid[c] === FILLED ? 30 : grid[c] === EMPTY ? -30 : msgFromRow[c] + msgFromCol[c];
+  }
+  return { belief, msgFromRow, msgFromCol, lastChange, lineUpdates };
+}
+
+// BP-guided decimation: repeatedly run loopy BP and fix the most confident
+// fraction of unknown cells, with exact line solving between rounds.
+// Budget is in BP line updates; cost returned in shared work units (6 per update).
+function decimate(puzzle, { frac = 0.1, bpIter = 15, damping = 0.5, budgetUpdates = 60000 } = {}) {
+  const grid = new Int8Array(puzzle.W * puzzle.H);
+  const bpScratch = makeBP(puzzle);
+  let init = null;
+  let updates = 0;
+  for (let round = 0; round < 300; round++) {
+    const r = lineSolve(puzzle, grid, Infinity, null, null);
+    if (r.status === 'solved') return { grid, solved: true, cost: updates * 6, unknown: 0 };
+    if (r.status === 'contradiction') return { grid, solved: false, cost: updates * 6, unknown: -1 };
+    if (updates > budgetUpdates) break;
+    const bp = runBP(puzzle, grid, { iterations: bpIter, damping, init }, bpScratch);
+    updates += bp.lineUpdates;
+    init = bp;
+    const unknown = [];
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unknown.push(i);
+    if (unknown.length === 0) return { grid, solved: verify(puzzle, grid), cost: updates * 6, unknown: 0 };
+    unknown.sort((a, b) => Math.abs(bp.belief[b]) - Math.abs(bp.belief[a]));
+    const k = Math.max(1, Math.floor(unknown.length * frac));
+    for (let i = 0; i < k; i++) {
+      const c = unknown[i];
+      grid[c] = bp.belief[c] >= 0 ? FILLED : EMPTY;
+    }
+  }
+  let unknown = 0;
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unknown++;
+  return { grid, solved: false, cost: updates * 6, unknown };
+}
+
+// One puzzle within a work-unit budget: BP decimation and probing search in turn.
+function solvePuzzle(puzzle, budget) {
+  const area = puzzle.W * puzzle.H;
+  let spent = 0;
+  const left = () => budget - spent;
+  if (area < 1000) {
+    clearLineCache();
+    const r = search(puzzle, { budget: Math.min(left(), 250000), fullProbe: true });
+    spent += Math.min(r.work, left());
+    if (r.solution) return { solution: r.solution, cost: spent };
+  }
+  const attempts = [
+    () => decimate(puzzle, { frac: 0.1, bpIter: 15, damping: 0.5, budgetUpdates: Math.min(55000, Math.floor(left() * 0.30 / 6)) }),
+    () => {
+      clearLineCache();
+      const r = search(puzzle, { budget: Math.floor(left() * 0.80), fullProbe: true });
+      return { grid: r.solution, solved: !!r.solution, cost: Math.min(r.work, left()), unknown: -1 };
+    },
+    () => decimate(puzzle, { frac: 0.05, bpIter: 20, damping: 0.5, budgetUpdates: Math.floor(left() / 6) }),
+  ];
+  for (const attempt of attempts) {
+    if (left() <= 20000) break;
+    const r = attempt();
+    spent += Math.min(r.cost, left());
+    if (r.solved) return { solution: r.grid, cost: spent };
+    // Decimation that stalls with few unknowns left: finish by search from its grid.
+    if (r.unknown > 0 && r.unknown <= 400 && left() > 20000) {
+      clearLineCache();
+      const s = search(puzzle, { budget: Math.floor(left() * 0.5), fullProbe: true, startGrid: r.grid });
+      spent += Math.min(s.work, left());
+      if (s.solution) return { solution: s.solution, cost: spent };
+    }
+  }
+  return { solution: null, cost: spent };
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -349,7 +561,7 @@ const puzzles = ids.map(id => {
 });
 // Smallest first; one work budget (line solves) shared across the set, unused
 // budget carries over to the puzzles after it.
-let remaining = 5200000;
+let remaining = 6600000;
 const order = puzzles.map((p, i) => i).sort((a, b) =>
   puzzles[a].puzzle.W * puzzles[a].puzzle.H - puzzles[b].puzzle.W * puzzles[b].puzzle.H);
 const answers = new Array(puzzles.length);
@@ -357,11 +569,10 @@ for (let oi = 0; oi < order.length; oi++) {
   const { id, puzzle } = puzzles[order[oi]];
   const area = puzzle.W * puzzle.H;
   const share = Math.floor(remaining / (order.length - oi));
-  const cap = area < 1000 ? 250000 : area < 2500 ? 700000 : Infinity;
+  const cap = area < 1000 ? 250000 : area < 2500 ? 900000 : Infinity;
   const budget = Math.max(50000, Math.min(share, cap));
-  clearLineCache();
-  const r = search(puzzle, { budget, fullProbe: true });
-  remaining -= Math.min(r.work, budget);
+  const r = solvePuzzle(puzzle, budget);
+  remaining -= Math.min(r.cost, budget);
   const grid = r.solution ?? new Int8Array(area);
   const rows = [];
   for (let y = 0; y < puzzle.H; y++) {
